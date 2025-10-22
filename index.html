@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Copyleaks Plagiarism & AI Checker</title>
+    
+    <!-- Tailwind CSS for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Contentful App SDK -->
+    <script src="https://unpkg.com/contentful-app-sdk@4"></script>
+    
+    <style>
+        /* A little extra style for better visual feedback */
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";
+            overflow: hidden;
+        }
+        .progress-bar-inner {
+            transition: width 0.3s ease-in-out;
+        }
+    </style>
+</head>
+<body class="p-4 bg-gray-50">
+
+    <div id="app" class="space-y-4">
+        <!-- App Header -->
+        <div class="flex items-center space-x-2">
+            <svg class="w-6 h-6 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
+            <h1 class="text-lg font-semibold text-gray-800">Copyleaks Scanner</h1>
+        </div>
+
+        <!-- Status & Results Area -->
+        <div id="status-container" class="p-4 bg-white rounded-lg border border-gray-200 shadow-sm min-h-[100px] flex items-center justify-center">
+            <!-- This content will be dynamically updated by JavaScript -->
+            <div id="initial-state" class="text-center text-gray-500">
+                <p>Click "Run Scan" to check for plagiarism and AI-generated content.</p>
+            </div>
+        </div>
+        
+        <!-- Action Button -->
+        <button id="scan-button" class="w-full bg-blue-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-opacity-50 transition-colors disabled:bg-gray-400 disabled:cursor-not-allowed">
+            Run Scan
+        </button>
+
+        <!-- Footer with last scan info -->
+        <div id="footer-info" class="text-xs text-center text-gray-400 pt-2">
+            &nbsp; <!-- Placeholder for dynamic content -->
+        </div>
+    </div>
+
+    <script>
+        // --- Configuration ---
+        // IMPORTANT: Replace this with the public URL of your deployed backend server
+        const BACKEND_URL = 'https://your-backend-server-url.com'; 
+        const POLLING_INTERVAL = 5000; // 5 seconds
+
+        // --- App Initialization ---
+        window.addEventListener('DOMContentLoaded', () => {
+            contentfulApp.init(sdk => {
+                // Adjust the height of the app iframe
+                sdk.window.startAutoResizer();
+                
+                // Initialize the main application logic
+                const app = new CopyleaksApp(sdk);
+                app.initialize();
+            });
+        });
+
+        class CopyleaksApp {
+            constructor(sdk) {
+                this.sdk = sdk;
+                this.field = this.sdk.field;
+                this.entry = this.sdk.entry;
+                this.locale = this.sdk.field.locale;
+                
+                // DOM Elements
+                this.scanButton = document.getElementById('scan-button');
+                this.statusContainer = document.getElementById('status-container');
+                this.footerInfo = document.getElementById('footer-info');
+
+                this.pollingId = null;
+
+                // Bind event listeners
+                this.scanButton.addEventListener('click', this.handleScanClick.bind(this));
+            }
+
+            /**
+             * Initializes the app by fetching the current status.
+             */
+            async initialize() {
+                this.updateUI('loading');
+                try {
+                    const response = await fetch(`${BACKEND_URL}/scan-status/${this.entry.getSys().id}/${this.field.id}`);
+                    if (response.ok) {
+                        const data = await response.json();
+                        this.updateUI(data.status, data);
+                    } else {
+                        // 404 means no scan history, which is normal
+                        this.updateUI('no_scan');
+                    }
+                } catch (error) {
+                    console.error('Error fetching initial status:', error);
+                    this.updateUI('error', { message: 'Could not connect to server.' });
+                }
+            }
+
+            /**
+             * Handles the click event of the "Run Scan" button.
+             */
+            async handleScanClick() {
+                const content = this.field.getValue();
+
+                if (!content || content.trim() === '') {
+                    this.sdk.notifier.warning('The content field is empty. Please add text to scan.');
+                    return;
+                }
+
+                this.updateUI('pending');
+
+                try {
+                    const response = await fetch(`${BACKEND_URL}/scan`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            entryId: this.entry.getSys().id,
+                            fieldId: this.field.id,
+                            locale: this.locale,
+                            content: content,
+                        }),
+                    });
+
+                    if (response.status === 202) {
+                        this.sdk.notifier.success('Scan submitted successfully. Results will appear shortly.');
+                        this.startPolling();
+                    } else {
+                        const errorData = await response.json();
+                        throw new Error(errorData.error || 'Failed to start scan.');
+                    }
+                } catch (error) {
+                    console.error('Error starting scan:', error);
+                    this.updateUI('error', { message: error.message });
+                    this.sdk.notifier.error(error.message);
+                }
+            }
+
+            /**
+             * Starts polling the backend for scan status updates.
+             */
+            startPolling() {
+                if (this.pollingId) clearInterval(this.pollingId);
+
+                this.pollingId = setInterval(async () => {
+                    try {
+                        const response = await fetch(`${BACKEND_URL}/scan-status/${this.entry.getSys().id}/${this.field.id}`);
+                        if (response.ok) {
+                            const data = await response.json();
+                            if (data.status === 'completed') {
+                                clearInterval(this.pollingId);
+                                this.updateUI('completed', data);
+                                this.sdk.notifier.success('Scan complete and results are in!');
+                            }
+                        }
+                    } catch (error) {
+                        console.error('Polling error:', error);
+                        clearInterval(this.pollingId);
+                        this.updateUI('error', { message: 'Lost connection during scan.' });
+                    }
+                }, POLLING_INTERVAL);
+            }
+
+            /**
+             * Updates the entire UI based on the current scan state.
+             * @param {string} state - The current state ('loading', 'no_scan', 'pending', 'completed', 'error').
+             * @param {object} data - The data associated with the state.
+             */
+            updateUI(state, data = {}) {
+                let html = '';
+                this.scanButton.disabled = false;
+                this.footerInfo.innerHTML = '&nbsp;';
+
+                switch (state) {
+                    case 'loading':
+                        this.scanButton.disabled = true;
+                        html = `<div class="text-center text-gray-500">Loading...</div>`;
+                        break;
+                    
+                    case 'no_scan':
+                        html = `<div class="text-center text-gray-500">Click "Run Scan" to check this field.</div>`;
+                        break;
+                    
+                    case 'pending':
+                        this.scanButton.disabled = true;
+                        html = `
+                            <div class="w-full text-center">
+                                <p class="text-lg font-semibold text-gray-700 mb-2">Scan in progress...</p>
+                                <div class="w-full bg-gray-200 rounded-full h-2.5">
+                                    <div class="bg-blue-600 h-2.5 rounded-full animate-pulse"></div>
+                                </div>
+                                <p class="text-sm text-gray-500 mt-2">Checking for plagiarism and AI content.</p>
+                            </div>
+                        `;
+                        break;
+                    
+                    case 'completed':
+                        const plagiarismColor = data.result.plagiarismScore > 10 ? 'text-red-600' : 'text-green-600';
+                        const aiColor = data.result.aiScore > 50 ? 'text-orange-600' : 'text-green-600';
+                        
+                        html = `
+                            <div class="w-full space-y-3">
+                                <div class="flex justify-between items-center">
+                                    <span class="font-semibold text-gray-700">Plagiarism Score</span>
+                                    <span class="font-bold text-xl ${plagiarismColor}">${data.result.plagiarismScore.toFixed(1)}%</span>
+                                </div>
+                                <div class="flex justify-between items-center">
+                                    <span class="font-semibold text-gray-700">AI Generated</span>
+                                    <span class="font-bold text-xl ${aiColor}">${data.result.aiScore.toFixed(1)}%</span>
+                                </div>
+                                <a href="${data.result.detailsUrl}" target="_blank" class="block text-center text-sm text-blue-600 hover:underline mt-2">
+                                    View Detailed Report
+                                </a>
+                            </div>
+                        `;
+                        this.footerInfo.textContent = `Last scan: ${new Date(data.result.completedAt).toLocaleString()}`;
+                        break;
+
+                    case 'error':
+                        html = `
+                            <div class="text-center text-red-600">
+                                <p class="font-semibold">An Error Occurred</p>
+                                <p class="text-sm">${data.message || 'Please try again.'}</p>
+                            </div>
+                        `;
+                        break;
+                }
+                this.statusContainer.innerHTML = html;
+            }
+        }
+    </script>
+</body>
+</html>
