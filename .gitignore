@@ -1,0 +1,12 @@
+node_modules/
+npm-debug.log*
+
+# Local env files. `server.env` is a committed template; real values stay local.
+.env
+.env.local
+
+# Exported Copyleaks artifacts and the built static report bundle.
+report-artifacts/
+dist-report/
+
+.DS_Store

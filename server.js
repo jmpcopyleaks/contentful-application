@@ -9,8 +9,15 @@ const express = require('express');
 const bodyParser = require('body-parser');
 const cors = require('cors');
 const { contentfulClient } = require('./contentful');
-const { Copyleaks } = require('copyleaks-sdk');
+const { Copyleaks } = require('plagiarism-checker');
 const { getDb, connectToDb } = require('./database');
+const { createReportRouter } = require('./report/routes');
+const { CopyleaksExportClient } = require('./report/lib/copyleaks-export');
+const {
+  FilesystemArtifactStore,
+  FirestoreArtifactStore,
+} = require('./report/lib/artifact-store');
+const { buildReportUrl } = require('./report/lib/embed-params');
 
 // Load environment variables from .env file
 require('dotenv').config();
@@ -19,6 +26,16 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 3001;
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+
+// The hosted report is served under /report, and Copyleaks plus the end user's
+// browser both fetch from it, so it needs the service's public URL.
+const PUBLIC_SERVER_URL = (process.env.PUBLIC_SERVER_URL || '').replace(/\/+$/, '');
+const REPORT_BASE_URL = `${PUBLIC_SERVER_URL}/report`;
+// Where exported artifacts live. `firestore` survives a restart on hosts with no
+// persistent disk (Cloud Run); `filesystem` is the default and is also the layout
+// the static bundle publishes from.
+const ARTIFACT_BACKEND = process.env.REPORT_ARTIFACT_BACKEND || 'filesystem';
+const ARTIFACT_DIR = process.env.REPORT_ARTIFACT_DIR || './report-artifacts';
 
 // --- Middleware ---
 app.use(cors());
@@ -34,8 +51,51 @@ app.listen(PORT, () => {
 });
 
 // --- Copyleaks SDK Initialization ---
+// The SDK's login is asynchronous and hands back a token that every call needs,
+// so cache it rather than logging in per request (Copyleaks rate-limits logins).
 const copyleaks = new Copyleaks();
-copyleaks.login(process.env.COPYLEAKS_EMAIL, process.env.COPYLEAKS_API_KEY);
+let copyleaksAuthToken = null;
+let copyleaksAuthTokenExpiresAt = 0;
+
+async function getCopyleaksAuthToken() {
+  // Refresh an hour early so a token never expires mid-submission.
+  if (copyleaksAuthToken && Date.now() < copyleaksAuthTokenExpiresAt - 60 * 60 * 1000) {
+    return copyleaksAuthToken;
+  }
+  copyleaksAuthToken = await copyleaks.loginAsync(
+    process.env.COPYLEAKS_EMAIL,
+    process.env.COPYLEAKS_API_KEY
+  );
+  const expiry = copyleaksAuthToken['.expire'];
+  copyleaksAuthTokenExpiresAt = expiry ? Date.parse(expiry) : Date.now() + 48 * 60 * 60 * 1000;
+  return copyleaksAuthToken;
+}
+
+// --- Hosted report ---
+// Artifact store shared by the router and the static bundle generator.
+const artifactStore =
+  ARTIFACT_BACKEND === 'firestore'
+    ? new FirestoreArtifactStore(db)
+    : new FilesystemArtifactStore(ARTIFACT_DIR);
+
+// Only build an export client when credentials exist; without one the service
+// still stores completed payloads, it just cannot export the report artifacts.
+const exportClient =
+  process.env.COPYLEAKS_EMAIL && process.env.COPYLEAKS_API_KEY
+    ? new CopyleaksExportClient({
+        email: process.env.COPYLEAKS_EMAIL,
+        apiKey: process.env.COPYLEAKS_API_KEY,
+      })
+    : null;
+
+const reportRouter = createReportRouter({
+  store: artifactStore,
+  exportClient,
+  publicBaseUrl: REPORT_BASE_URL,
+  // Reuse the webhook secret: both guard URLs handed to Copyleaks.
+  ingestSecret: WEBHOOK_SECRET,
+});
+app.use('/report', reportRouter);
 
 // --- API Endpoints ---
 
@@ -56,9 +116,14 @@ app.post('/scan', async (req, res) => {
       webhooks: {
         status: `${process.env.PUBLIC_SERVER_URL}/webhook/copyleaks/{STATUS}?secret=${WEBHOOK_SECRET}`
       },
-      base64: Buffer.from(content).toString('base64'),
+      base64: Buffer.from(content, 'utf8').toString('base64'),
       filename: `${entryId}-${fieldId}.txt`,
       properties: {
+        sandbox: false,
+        indexing: { copyleaksDb: false },
+        // Without internet scanning there are no matches, and the hosted report
+        // has nothing to open.
+        scanning: { internet: true },
         aiGeneratedText: { detect: true },
         developerPayload: JSON.stringify({ entryId, fieldId, locale }),
       }
@@ -76,7 +141,8 @@ app.post('/scan', async (req, res) => {
     });
     
     console.log(`[${scanId}] Submitting scan to Copyleaks for entry ${entryId}`);
-    await copyleaks.submitFile(scanId, submission);
+    const authToken = await getCopyleaksAuthToken();
+    await copyleaks.submitFileAsync(authToken, scanId, submission);
 
     res.status(202).json({
         message: 'Scan submitted successfully.',
@@ -108,10 +174,38 @@ app.post('/webhook/copyleaks/:status', async (req, res) => {
 
         console.log(`[${scanId}] Received '${req.params.status}' webhook from Copyleaks.`);
 
+        // Store the completed payload and start the export that fetches the
+        // crawled version and every result -- the three artifacts the hosted
+        // report reads. Failing this must not lose the scan result itself.
+        // Only a `completed` payload carries results to export; an `error`
+        // webhook reaches this handler too.
+        let reportUrl = null;
+        if (req.params.status === 'completed') {
+            try {
+                const outcome = await reportRouter.ingestCompletedScan(scanResult);
+                reportUrl = buildReportUrl(`${REPORT_BASE_URL}/${encodeURIComponent(scanId)}/embed.json`);
+                console.log(
+                    `[${scanId}] Hosted report queued (${outcome.resultCount} results, ` +
+                    `export ${outcome.exportStarted ? 'started' : 'skipped'}).`
+                );
+            } catch (reportError) {
+                // A failed export must not lose the scan result itself.
+                console.error(`❌ [${scanId}] Failed to prepare hosted report:`, reportError.message);
+            }
+        }
+
         const resultSummary = {
-            plagiarismScore: scanResult.results.score.aggregated,
+            // `aggregatedScore` is the field name in the completed webhook;
+            // `aggregated` is left as a fallback for older payloads.
+            plagiarismScore:
+                scanResult.results.score.aggregatedScore ??
+                scanResult.results.score.aggregated ??
+                0,
             aiScore: scanResult.results.aiGeneratedText?.aggregatedScore || 0,
             detailsUrl: scanResult.results.details,
+            // The embeddable hosted report for this scan.
+            reportUrl,
+            scanId,
             completedAt: new Date(),
         };
 

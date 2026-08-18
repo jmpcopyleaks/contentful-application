@@ -20,6 +20,15 @@
         .progress-bar-inner {
             transition: width 0.3s ease-in-out;
         }
+        /* The hosted report needs real height to be usable inside the app panel. */
+        #report-frame {
+            width: 100%;
+            height: 70vh;
+            min-height: 520px;
+            border: 1px solid #e5e7eb;
+            border-radius: 8px;
+            background: #fff;
+        }
     </style>
 </head>
 <body class="p-4 bg-gray-50">
@@ -53,8 +62,21 @@
     <script>
         // --- Configuration ---
         // IMPORTANT: Replace this with the public URL of your deployed backend server
-        const BACKEND_URL = 'https://your-backend-server-url.com'; 
+        const BACKEND_URL = 'https://your-backend-server-url.com';
         const POLLING_INTERVAL = 5000; // 5 seconds
+
+        // Origin of the Copyleaks hosted report viewer. The report page is handed
+        // the URL of a small params file served by our backend, and fetches the
+        // scan's artifacts from there itself.
+        const REPORT_ORIGIN = 'https://report.sand-box.info';
+        const REPORT_PATH = '/v2.0/preview';
+
+        /** The hosted report URL for a scan, or null if we have no scan id. */
+        function hostedReportUrl(scanId) {
+            if (!scanId) return null;
+            const paramsUrl = BACKEND_URL + '/report/' + encodeURIComponent(scanId) + '/embed.json';
+            return REPORT_ORIGIN + REPORT_PATH + '?params=' + paramsUrl;
+        }
 
         // --- App Initialization ---
         window.addEventListener('DOMContentLoaded', () => {
@@ -203,27 +225,50 @@
                         `;
                         break;
                     
-                    case 'completed':
-                        const plagiarismColor = data.result.plagiarismScore > 10 ? 'text-red-600' : 'text-green-600';
-                        const aiColor = data.result.aiScore > 50 ? 'text-orange-600' : 'text-green-600';
-                        
+                    case 'completed': {
+                        // Scores can be absent on an older stored result; treat a
+                        // missing score as unknown rather than crashing on toFixed.
+                        const plagiarism = Number(data.result.plagiarismScore);
+                        const ai = Number(data.result.aiScore);
+                        const fmt = (n) => (Number.isFinite(n) ? n.toFixed(1) + '%' : '—');
+                        const plagiarismColor = plagiarism > 10 ? 'text-red-600' : 'text-green-600';
+                        const aiColor = ai > 50 ? 'text-orange-600' : 'text-green-600';
+                        const scanId = data.result.scanId || data.scanId;
+                        const reportUrl = data.result.reportUrl || hostedReportUrl(scanId);
+
                         html = `
                             <div class="w-full space-y-3">
                                 <div class="flex justify-between items-center">
                                     <span class="font-semibold text-gray-700">Plagiarism Score</span>
-                                    <span class="font-bold text-xl ${plagiarismColor}">${data.result.plagiarismScore.toFixed(1)}%</span>
+                                    <span class="font-bold text-xl ${plagiarismColor}">${fmt(plagiarism)}</span>
                                 </div>
                                 <div class="flex justify-between items-center">
                                     <span class="font-semibold text-gray-700">AI Generated</span>
-                                    <span class="font-bold text-xl ${aiColor}">${data.result.aiScore.toFixed(1)}%</span>
+                                    <span class="font-bold text-xl ${aiColor}">${fmt(ai)}</span>
                                 </div>
-                                <a href="${data.result.detailsUrl}" target="_blank" class="block text-center text-sm text-blue-600 hover:underline mt-2">
-                                    View Detailed Report
-                                </a>
+                                ${reportUrl ? `
+                                <div class="flex items-center justify-between gap-2 pt-2 border-t border-gray-100">
+                                    <button id="toggle-report" class="text-sm font-medium text-blue-600 hover:underline">
+                                        Show full report
+                                    </button>
+                                    <a href="${reportUrl}" target="_blank" rel="noopener" class="text-sm text-blue-600 hover:underline">
+                                        Open in new tab &#8599;
+                                    </a>
+                                </div>
+                                <div id="report-slot" class="hidden pt-2"></div>
+                                ` : `
+                                <p class="text-sm text-gray-500 pt-2 border-t border-gray-100">
+                                    The detailed report is not available for this scan yet.
+                                </p>
+                                `}
                             </div>
                         `;
                         this.footerInfo.textContent = `Last scan: ${new Date(data.result.completedAt).toLocaleString()}`;
+                        // Defer wiring until the markup is in the DOM.
+                        this.pendingReportUrl = reportUrl;
+                        this.pendingScanId = scanId;
                         break;
+                    }
 
                     case 'error':
                         html = `
@@ -235,6 +280,76 @@
                         break;
                 }
                 this.statusContainer.innerHTML = html;
+                if (state === 'completed' && this.pendingReportUrl) {
+                    this.wireReportToggle(this.pendingReportUrl, this.pendingScanId);
+                }
+            }
+
+            /**
+             * Lazily embeds the hosted report. The iframe is only created on demand:
+             * it loads the full report app, which is wasted work for an editor who
+             * just wants to glance at the two scores.
+             */
+            wireReportToggle(reportUrl, scanId) {
+                const button = document.getElementById('toggle-report');
+                const slot = document.getElementById('report-slot');
+                if (!button || !slot) return;
+
+                button.addEventListener('click', async () => {
+                    const isHidden = slot.classList.contains('hidden');
+                    if (!isHidden) {
+                        slot.classList.add('hidden');
+                        button.textContent = 'Show full report';
+                        return;
+                    }
+
+                    slot.classList.remove('hidden');
+                    button.textContent = 'Hide full report';
+
+                    if (slot.dataset.loaded === 'true') return;
+
+                    // The report is only useful once the exported artifacts have
+                    // landed; say so plainly instead of framing an empty report.
+                    slot.innerHTML = '<p class="text-sm text-gray-500">Loading report…</p>';
+                    const ready = await this.isReportReady(scanId);
+                    if (!ready) {
+                        slot.innerHTML =
+                            '<p class="text-sm text-gray-500">The report data is still being ' +
+                            'exported from Copyleaks. Try again in a moment.</p>';
+                        return;
+                    }
+
+                    const iframe = document.createElement('iframe');
+                    iframe.id = 'report-frame';
+                    iframe.src = reportUrl;
+                    iframe.title = 'Copyleaks report';
+                    iframe.setAttribute('allowfullscreen', '');
+                    slot.innerHTML = '';
+                    slot.appendChild(iframe);
+                    slot.dataset.loaded = 'true';
+                    // The panel is taller now, so let Contentful resize the app frame.
+                    if (this.sdk.window && this.sdk.window.updateHeight) {
+                        this.sdk.window.updateHeight();
+                    }
+                });
+            }
+
+            /**
+             * Asks the backend whether every artifact the report needs has arrived.
+             * Treated as ready on a network error so a transient blip does not hide
+             * a report that would actually load.
+             */
+            async isReportReady(scanId) {
+                if (!scanId) return true;
+                try {
+                    const res = await fetch(`${BACKEND_URL}/report/${encodeURIComponent(scanId)}/status`);
+                    if (!res.ok) return false;
+                    const status = await res.json();
+                    return Boolean(status.ready);
+                } catch (error) {
+                    console.warn('Could not check report status:', error);
+                    return true;
+                }
             }
         }
     </script>

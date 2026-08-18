@@ -1,0 +1,15 @@
+{
+  "_comment": "Sample scan IDs supplied by Demi. These are the scans the hosted report is built for.",
+  "scanIds": [
+    "784b8e564543421d93a92036a3e6d4f8",
+    "8fd8eb66c66445f0b633363985fd4c32",
+    "91a0bb8d849d4a7791d0ac93f775689c",
+    "c07e62875c864cf682d9e0af781e746d",
+    "99756f907da1432aa9bcc33307caa6a9",
+    "84bbdf98346c40a984a5c3f1fdf7c4a0",
+    "94a2c1f8b5af402fa1c740a1ff869607",
+    "0ccf6627c2cc444c8ed03ad104f5e880",
+    "17d9fbb1a6944aa2bd215a5e6df41257",
+    "8ef5e712eece4d449a2ada0c586f8ce0"
+  ]
+}
